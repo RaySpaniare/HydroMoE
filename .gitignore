@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.nbc
+*.nbi
+*.local.json
+*.pt
+*.pth
+*.ckpt
+*optimal_params*.json
+/outputs/
