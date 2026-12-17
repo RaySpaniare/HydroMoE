@@ -1,254 +1,79 @@
-# HydroMoE v1.0 Architecture Detailed Description
-
-## 1. Abstract
-
-`HydroMoE v1.0` is a Mixture-of-Experts (MoE) deep learning model for basin runoff forecasting. Its core design innovatively fuses physics-based models (PBM) with specialized neural network (NN) experts to leverage both the interpretability and conservation properties of physical models and the flexible nonlinear fitting ability of data-driven models. The architecture is modular and decomposes the hydrological cycle into four core modules: Snow (accumulation and melt), Runoff generation, Evapotranspiration (ET), and Drainage & baseflow.
-
-Within each module, the PBM expert and NN expert operate in parallel. A module-level gate network dynamically learns how to combine them. Sequence context is extracted by a multi-head self-attention based encoder. Module outputs are integrated using a two-way convex combination and a soft "available water" upper bound mechanism to produce final runoff predictions. Additionally, a regime-specific residual calibration module provides refined corrections based on flow regimes (low/mid/high).
-
-Training incorporates several advanced strategies such as station-level sample weighting based on historical performance and a risk-refinement retraining procedure for low-performing stations. The design aims to deliver high accuracy, strong generalization, and interpretability while remaining flexible for future research and improvements.
-
----
-
-## 2. Architectural Philosophy
-
-`HydroMoE` is rooted in hybrid modeling: no single model can perfectly capture all aspects of hydrological processes. PBMs are strong at enforcing conservation laws and macro-scale behavior, while NNs excel at learning complex local nonlinearities. `HydroMoE` is built to combine the strengths of both.
-
-### 2.1 Hybrid Mixture-of-Experts
-
-Unlike classical MoE which tends to route inputs to a single "best" expert, `HydroMoE` uses a cooperative expert paradigm inside each hydrological module:
-
-- PBM expert: provides a physically-grounded baseline prediction.
-- NN expert: learns complex, data-driven corrections and patterns that PBM cannot capture.
-
-A gate network dynamically decides how much to trust the PBM vs the NN given the current input.
-
-### 2.2 Modular Decoupling of Physical Processes
-
-The hydrological cycle is decomposed into four modules which provides:
-
-- Better interpretability: examine module-specific behavior (e.g., snow melt, baseflow).
-- Easier targeted improvements: replace or improve a single module without reworking the whole model.
-- Reduced learning complexity: each NN expert focuses on a specific sub-process.
-
-### 2.3 End-to-End Training with Physical Priors
-
-Although the PBM expert's parameters are optimized offline, the full hybrid model (NN experts and gating networks) is trained end-to-end. Gradients flow to NN experts and gates, not into PBM parameters. The learning objective is to learn when to rely on the physical model rather than to modify the physical laws themselves.
-
-### 2.4 Hierarchical Gating
-
-Two hierarchical gating levels provide coarse-to-fine decisions:
-
-1. Module-level gating: decides the PBM/NN mixture per module.
-2. Regime calibration gating: a final residual correction based on the current flow regime (low/mid/high).
-
----
-
-## 3. Data Processing & Feature Engineering
-
-High-quality data and features are essential. `HydroMoE` uses an efficient and robust pipeline that converts long-table station time series (CSV/Parquet) into model-ready normalized sequence samples.
-
-Default driver features: `precip`, `temp`, `pet`. Target: `runoff` (daily).
-
-### 3.1 Smart Data Loading & Caching (`MoE_data_loader.py`, `MoE_data_utils.py`)
-
-To handle large-scale time series, the loader implements:
-
-- Two-level caching: file-level (Parquet/Feather caches) and in-memory `_GLOBAL_DATA_CACHE` for session reuse.
-- Automatic format detection (`read_table_auto`) which reads Parquet/Feather preferentially; for CSV it infers dtypes and uses float32 and categorical encodings to reduce memory.
-- Sequence caching: once sequences are built (given sequence_length, stride, feature_cols), they are cached for reuse when configuration parameters match.
-
-### 3.2 Advanced Normalization (`MoE_advanced_normalization.py`)
-
-Runoff often follows a highly skewed distribution. `HydroLogNormalizer` applies a log1p transform plus robust scaling using median and MAD (median absolute deviation) to reduce sensitivity to extreme events.
-
-Normalization (forward):
-
-- y' = log1p(y + c)
-- y_norm = (y' - median(y')) / MAD(y')
-
-Inverse:
-
-- y = expm1(y' * MAD + median) - c
-- final output clamped to min 0.0.
-
-### 3.3 Feature Augmentation (`MoE_lowflow_augment.py` & `MoE_feature_engineering.py`)
-
-- Low-flow augmentation: `augment_csv_with_runoff_lags` creates lagged runoff features and rolling stats to capture autocorrelation and improve low-R² station performance. All lagged features use strict history (shift(1)) to avoid leakage.
-
-- HydroFeatureEngineer (optional): creates multi-window statistics, seasonal encodings, extreme-event flags, interaction features (e.g., precip - pet), and trend features.
-
-### 3.4 Dataset Construction (`FixedHydroDataset`)
-
-Datasets are constructed by time-based splits (recommended) or proportion-based splits and then sliced into sliding windows of `sequence_length` with stride `sequence_stride`.
-
-Key sample items returned by the DataLoader:
-
-- `features`: [sequence_length, num_features]
-- `targets`: scalar (last timestep runoff)
-- `targets_seq`: [sequence_length]
-- `time_features`: [sequence_length, num_time_features]
-- `raw_features_last`: unnormalized features at last timestep (PET, precip, temp) for PBM
-- `station_id`, `station_idx`
-
-Test set uses stride=1 to produce daily predictions.
-
----
-
-## 4. Core Model Architecture (`MoE_hybrid_model.py`)
-
-The model follows an "encode → process → combine → calibrate" pipeline.
-
-### 4.1 Input Encoding & Temporal Context
-
-- `feature_encoder`: linear projection from input features d_input to d_model.
-- `HydroAttentionBlock`: stacked multi-head self-attention with positional encoding and RMSNorm.
-- Pre-norm RMSNorm improves stability; FFN uses Linear(d_model, 4*d_model) → GELU → Dropout → Linear(4*d_model, d_model).
-
-The last time step of the attention output is used as `module_input` for all modules.
-
-### 4.2 Modular Hydrological Processes
-
-Each module (snow, runoff, et, drainage) follows the PBM + NN expert pattern with a `ModuleGate` computing a softmax-weighted mixture:
-
-Output_module = w_pbm * Output_pbm + w_nn * Output_nn
-
-#### NN Expert:
-- `MLPExpert` by default uses hidden_dim = d_model // 2 and num_layers = 2, producing a scalar output per module.
-
-#### PBM Expert:
-- Implemented as a batch-vectorized, stateless physical calculator using station-specific CMA-ES parameters. PBM runs under `torch.no_grad()` and does not receive gradients.
-
-#### ModuleGate:
-- Small MLP producing logits which are temperature-scaled and softmaxed to yield [w_pbm, w_nn]. A learnable bias `b_expert` and temperature `tau_module` control the soft/hardness.
-
-### 4.3 Final Runoff Combination & Physical Constraints
-
-- Two-way convex combination: an `alpha_head` computes allocation between quick flow (from runoff module) and baseflow (from drainage module), followed by `softplus` to ensure non-negativity and convex combination.
-
-- Available Water Soft Upper Bound: available water A ≈ ReLU(precip + snow_output - pet). An `avail_head` maps components to an A_mapped upper bound. The final smoothing min uses:
-
-Q_final = A_mapped - softplus(A_mapped - Q_comb)
-
-This yields a differentiable soft-min preventing the final runoff from exceeding available water.
-
-### 4.4 Two-Stage Calibration
-
-1) Internal regime residual calibration: a `regime_encoder` pools attention outputs and a `regime_gate` outputs weights for low/mid/high experts which predict residuals ΔQ_i. The weighted sum ΔQ is scaled by a small trainable factor s and added to Q_final with clamp to non-negative.
-
-2) External station affine calibration: `CalibratedHybridModel` wraps the base model and learns a station embedding and a small affine correction (scale, shift) based on station_vec, regime weights, lon/lat. Scale and shift are constrained via tanh so calibration is a subtle adjustment.
-
----
-
-## 5. Training Strategy & Losses
-
-### 5.1 Enhanced Trainer (`MoE_trainer_enhanced.py`)
-
-- Station sample weighting: stations with low historical R² receive higher loss weight to focus training on weak stations.
-
-w_station = 1 + λ * clamp(0.5 - R2_station, 0, 1)
-
-### 5.2 Compound Losses (`MoE_losses.py`)
-
-- Core loss: MSE.
-- KGE loss: targets Kling-Gupta Efficiency directly.
-- StationR2Loss: per-station 1 - R² averaged across station groups.
-- WeightedHydroLoss: gives more weight to high-flow events.
-- ExpertSpecializationLoss: encourages gate specialization by penalizing very uniform gate distributions.
-
-Gradient clipping is applied after backprop to prevent exploding gradients.
-
----
-
-## 6. Evaluation & Risk Optimization
-
-### 6.1 Metrics (`MoE_metrics.py`)
-
-R², KGE, RMSE, Bias, and other hydrology-focused metrics are computed per station and globally.
-
-### 6.2 Risk Refinement (`MoE_risk_refiner.py`)
-
-Low-performing stations (R² < threshold) are identified and the model is fine-tuned on those stations with targeted data filtering, smaller LR, and specialized early stopping based on average R² for risk stations.
-
----
-
-## 7. Configuration Overview
-
-- DataConfig / FixedDataConfig: data paths, `feature_cols`, `target_col`, `sequence_length`, time split definitions.
-- ModelConfig: `input_size`, `d_model`, `num_heads`, `num_attention_layers`, `module_gate_temperature`, `pbm_min_weight`, etc.
-- TrainingConfig: `batch_size`, `learning_rate`, `scheduler`, `gradient_clip`, `eval_every`, `early_stopping_patience`.
-- SystemConfig: `device` ("auto"), `num_workers`, `pin_memory` (Windows defaults are set for compatibility).
-
-Configs can be loaded via `HydroMoEConfig.from_dict()`.
-
----
-
-## 8. CMA-ES Integration & PBM Robustness
-
-`CMAESParamLoader` loads station-specific PBM parameters (default file `cmaes_optimal_params.json`) and caches them. PBM uses station parameters when available and falls back to defaults or a simple NN when not.
-
-PBM computations are vectorized and constrained (clamping, softplus) to keep results non-negative and within reasonable ranges.
-
----
-
-## 9. Global Caching & Warmup
-
-- `_GLOBAL_DATA_CACHE` caches raw_data, filtered views, sequences, and scalers.
-- `preload_all_datasets` warms the cache to reduce startup latency.
-- `clear_data_cache` frees memory when configuration changes.
-
----
-
-## 10. Attention Encoder Stack
-
-- Default 2 stacked `HydroAttentionBlock` layers. Gradient checkpointing optional to trade compute for memory.
-- Pre-norm RMSNorm and FFN with dropout and GELU.
-- Multiscale attention modules available in `MoE_multiscale_attention.py` but not enabled by default.
-
----
-
-## 11. Training Loop & Validation
-
-- `EnhancedTrainer` drives epochs, training steps, validation, and early stopping.
-- Saving policy: best model (by validation metric) saved as `outputs/enhanced_hydromoe_best.pth` with backups.
-
----
-
-## 12. Risk Refinement Workflow
-
-- Identify risk stations (default r2_threshold = 0.2), build filtered datasets, fine-tune the model only on those stations with smaller LR and shorter cycles.
-
----
-
-## 13. Gating Mechanics
-
-- `ModuleGate` supports soft/hard routing (Top-K or Gumbel-softmax), temperature control, and optional quality-guidance via a performance tracker.
-- `RegimeGate` pools sequence context and produces regime weights used internally and also by station calibration.
-
----
-
-## 14. Inference & Diagnostics
-
-- `MoE_export_gate_timeseries.py` exports per-time-step predictions, gate weights, available water, and calibration params for diagnostic analysis.
-- `MoE_evaluator_simple.py` computes global and per-station metrics and exports `station_expert_weights.csv` and other artifacts.
-
----
-
-## 15. End-to-End Pipeline
-
-1. Raw long-table CSV → optional lag augmentation → dataset construction → normalization → sliding-window sequences → DataLoader
-2. Model: feature encoder → attention → 4 modules (PBM + NN + gate) → convex combination & soft upper bound → internal regime calibration → optional station affine calibration
-3. Loss computation, gradient clipping, optimizer updates
-4. Evaluation and export of diagnostics
-
----
-
-## 16. Monitoring & Debugging
-
-- Gradient health check tools, gate usage statistics, cache info utilities, and recommendations for addressing expert collapse or abnormal gate behaviors.
-
----
-
-## 17. Conclusion
-
-`HydroMoE v1.0` provides a modular, physically-informed, and flexible framework that combines physics-based priors and data-driven correction to produce accurate and interpretable runoff forecasts. The design balances computational efficiency, interpretability, and extensibility for future research directions such as multiscale attention or online adaptation of PBM parameters.
+# HydroMoE 运行与模型接口
+
+[论文正文](https://doi.org/10.1038/s43247-026-03799-z) · [补充材料 S8–S12 与 S2–S5](https://static-content.springer.com/esm/art%3A10.1038%2Fs43247-026-03799-z/MediaObjects/43247_2026_3799_MOESM2_ESM.pdf)
+
+## 数据与运行文件
+
+`HYDROMOE_CONFIG` 指向仓库外或本地忽略的 JSON。路径相对于 JSON 文件所在目录解析。支持 CPU 及 GPU，FP16 仅在 GPU 上启用。训练和测试分别运行，具体命令见 [README](README.md)。
+
+数据文件支持 CSV 和 Parquet。提供 `station_id`、`date`、`pet`、`precip`、`temp`、`runoff`。站号采用字符串以保留前导零，气象单位是 mm/day、mm/day 和 °C，径流单位是 mm/day。气象序列按站点连续逐日排列，验证和测试所需的前置气象窗口允许跨期。无效或缺失径流保留为缺测，训练和指标计算使用有效观测。气象缺值、日期断档和重复会直接报错。
+
+| 配置字段 | 类型与用途 |
+| --- | --- |
+| `data_path`、`output_dir` | 输入表和本地实验输出目录 |
+| `train_start`、`train_end`、`validation_end`、`test_end` | ISO 日期。验证和测试从上一期间终点翌日开始 |
+| `variant` | `hydromoe`、`pbm_only`、`nn_only`、`pbm_snow`、`pbm_et`、`pbm_runoff`、`pbm_drainage` 或 `lstm`。单过程消融将相应门固定到物理支路，其余支路继续训练 |
+| `model` | HydroMoE 及其神经消融需要的模型对象 |
+| `training` | 训练与窗口配置对象 |
+| `pbm_parameters` | 使用物理支路时需提供的训练期率定参数 JSON |
+| `pbm_provider` | 可选。按 `module:function` 指向使用者提供的物理内核 |
+| `lstm` | 区域 LSTM 的外部配置对象 |
+
+### 模型对象
+
+| 字段 | 类型与用途 |
+| --- | --- |
+| `context_width`、`attention_heads`、`attention_layers` | 正整数。注意力上下文宽度、头数和层数 |
+| `process_width` | 正整数。过程 MLP 隐层宽度 |
+| `gate_width`、`gate_inner_width` | 正整数。门控 MLP 两个隐层宽度 |
+| `regime_width` | 正整数。水期专家隐层宽度 |
+| `calibration_width`、`station_embedding_width` | 正整数。站点校准隐层及嵌入宽度 |
+| `dropout`、`gate_inner_dropout` | 概率。通用 dropout 和门控第二隐层 dropout |
+| `gate_initial_bias` | 实数。过程物理权重的初始 logit 偏置 |
+
+### 训练对象
+
+| 字段 | 类型与用途 |
+| --- | --- |
+| `window`、`stride` | 正整数。输入窗口和训练采样步长。验证、测试逐日输出 |
+| `batch_candidates` | 正整数数组。仅传一个候选时固定批量，多候选时用真实训练步骤测速 |
+| `benchmark_warmup_steps`、`benchmark_steps` | 整数。每个候选的预热与计时步数 |
+| `epochs`、`early_stop_patience` | 正整数。训练轮数和 HydroMoE 提前停止耐心 |
+| `learning_rate`、`adam_beta1`、`adam_beta2`、`adam_epsilon` | Adam 优化设置 |
+| `lr_factor`、`lr_patience` | HydroMoE 验证停滞时的学习率缩减因子和等待轮数 |
+| `grad_clip` | 梯度范数上限 |
+| `mse_weight`、`kge_weight`、`entropy_weight` | 原量纲 MSE、流域 KGE′ 损失和门熵系数 |
+| `balance_weight`、`balance_tolerance` | 水量平衡软惩罚的系数和容差 |
+| `gate_smoothness_weight` | 可选。启用时惩罚相邻目标日过程门权重变化 |
+| `seed`、`mixed_precision` | 整数随机种子和布尔 FP16 开关 |
+
+### 训练期 PBM 参数
+
+外部 JSON 的 `calibration_start` 和 `calibration_end` 声明率定期，两者须落在训练期间。`station_parameters` 以输入数据中的完整站号为键，每站对应一组私有参数。使用者负责确保文件中的率定期声明与实际率定流程一致。
+
+随代码提供的 S2 参考实现读取以下参数名，无默认物理参数或初始状态值。
+
+| 过程 | 字段 |
+| --- | --- |
+| 雨雪分配 | `snow_transition_temperature`、`snow_transition_slope` |
+| 融雪 | `melt_temperature`、`melt_factor`、`melt_transition_slope` |
+| 蒸散 | `et_stress`、`et_scale` |
+| 地表径流和补给 | `soil_capacity`、`runoff_shape`、`percolation_rate` |
+| 地下水退水 | `linear_recession`、`nonlinear_recession` |
+| 初始状态 | `initial_snow`、`initial_soil`、`initial_groundwater` |
+
+使用自己的 HydroPy 或 CMA-ES 参数结构时，通过 `pbm_provider` 接入受信任的 Python 函数。该函数仅接收 `station_id`、日序 `dates`、按 PET、降水、气温排列的原量纲 `forcings` 和该站点的 `parameters`。返回 `(fluxes, storage, storage_change)`。其中 `fluxes` 列顺序为融雪、实际蒸散、地表出流、地下出流。后两项用于径流，融雪是系统内部通量。后两个数组分别为每日日末总储量与日变化。物理批次按完整站点记录回放，代码逐日检查储量连续性和水量闭合。物理模拟失败会报告站点和错误。
+
+## 补充材料中的实现口径
+
+- S9 的时序编码采用注意力、残差和 LayerNorm。过程专家以时序上下文为输入，Sigmoid 给出物理权重，神经权重为其补数。三水期专家按 Softmax 汇总，站点校准以站点嵌入、当天三项气象和过程物理门权重的均值、标准差为输入。
+- S8 将物理参数列为离线率定后固定，S2 部分文字同时描述端到端可微物理参数。此实现采用 S8 的参数冻结方式，训练梯度更新神经专家、过程门、水期专家和站点校准。参考内核采用随温度升高而降低的降雪比例、受雪储量约束的融雪、受供需约束的蒸散和保守的地下水更新。使用外部内核可复用原始物理实现和参数字段。
+- 使用 S10 的 Adam、验证期 KGE′ 调度与选模、物理量纲的组合损失。门熵和相邻日期平滑都有独立接口。水量平衡软惩罚分别检查混合过程出流与最终出口径流，使用固定 PBM 储量变化作为参考。严格逐日闭合适用于物理内核，最终混合预测受软约束。
+- 按 S5 逐站计算 NSE 和使用变异系数比的 KGE′。无有效样本、零方差等导致指标未定义时保留缺失值。门控逐日序列和预测从同一验证选定检查点导出。
+- 公开配置需由使用者从论文或自己的研究协议填入。历史检查点来自旧运行链，新模型无法与其权重结构兼容。当前实现需要重新训练和独立评分。
+
+## 区域 LSTM 与集成
+
+`lstm` 对象要求 `hidden_size`、`layers`、`output_dropout`、`forget_bias`、`target_noise_std`、`loss` 和 `learning_rate_schedule`。损失可选 `mse` 或 `rmse`。学习率计划为按生效轮次递增的 `[epoch, factor]` 数组，因子作用于当前学习率。
+
+`MoE_lstm_baseline.py` 的 `HYDROMOE_LSTM_SEARCH` 指向另一份外部 JSON，含 `search_space`、`trial_count`、`top_count`、`search_seed` 和 `ensemble_seeds`。`search_space` 给出 `lstm` 各字段及 `batch_size` 的候选数组。搜索阶段只按验证 NSE 选择配置。固定入选配置后按外部种子列表训练成员，冻结检查点，再通过测试模式按站点和日期对成员输出取中位数。这样 LSTM 和 HydroMoE 使用相同气象输入及评价数据口径。
